@@ -2,7 +2,7 @@
 //!
 //! The demo. The HN moment. Download, run, go "holy shit."
 //!
-//! ```
+//! ```text
 //! $ plato index ./docs
 //! $ plato search "pythagorean theorem"
 //! $ plato check "rm -rf /home"
@@ -13,15 +13,13 @@
 //!
 //! Zero external deps. Cargo 1.75. Runs everywhere.
 
-use std::collections::HashMap;
 use std::env;
-use std::fs;
-use std::path::Path;
 
 // ── Tile ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 struct Tile {
+    #[allow(dead_code)] // stable handle, unread so far
     id: String,
     question: String,
     answer: String,
@@ -29,7 +27,9 @@ struct Tile {
     domain: String,
     confidence: f64,
     use_count: u32,
+    #[allow(dead_code)] // provenance: set at creation, read by no path yet
     ghost_score: f64,
+    #[allow(dead_code)] // provenance: set at creation, read by no path yet
     created_tick: u64,
 }
 
@@ -38,10 +38,14 @@ impl Tile {
         let mut t = self.question.clone();
         t.push(' ');
         t.push_str(&self.answer);
-        for tag in &self.tags { t.push(' '); t.push_str(tag); }
+        for tag in &self.tags {
+            t.push(' ');
+            t.push_str(tag);
+        }
         t
     }
 
+    #[allow(dead_code)] // part of the unwired tick clock (PlatoEngine::tick)
     fn decay(&mut self) {
         self.ghost_score = (self.ghost_score + 0.04).min(1.0);
     }
@@ -56,19 +60,36 @@ fn score_tile(tile: &Tile, query: &str) -> f64 {
 
     // Keyword match
     let kw_hits = query_words.iter().filter(|w| text.contains(*w)).count();
-    let keyword = if query_words.is_empty() { 0.0 } else { kw_hits as f64 / query_words.len() as f64 };
+    let keyword = if query_words.is_empty() {
+        0.0
+    } else {
+        kw_hits as f64 / query_words.len() as f64
+    };
 
-    if keyword < 0.01 { return 0.0; } // no keyword match = no result
+    if keyword < 0.01 {
+        return 0.0;
+    } // no keyword match = no result
 
     // Domain match
-    let domain = if tile.domain.to_lowercase().contains(&query_lower) { 1.0 }
-        else { query_words.iter().filter(|w| tile.domain.to_lowercase().contains(*w)).count() as f64 / query_words.len().max(1) as f64 };
+    let domain = if tile.domain.to_lowercase().contains(&query_lower) {
+        1.0
+    } else {
+        query_words
+            .iter()
+            .filter(|w| tile.domain.to_lowercase().contains(*w))
+            .count() as f64
+            / query_words.len().max(1) as f64
+    };
 
     // Ghost (invert: alive = good)
     let alive = 1.0 - tile.ghost_score;
 
     // Frequency
-    let freq = if tile.use_count > 100 { 1.0 } else { tile.use_count as f64 / 100.0 };
+    let freq = if tile.use_count > 100 {
+        1.0
+    } else {
+        tile.use_count as f64 / 100.0
+    };
 
     // Belief (use confidence as proxy)
     let belief = tile.confidence;
@@ -79,21 +100,42 @@ fn score_tile(tile: &Tile, query: &str) -> f64 {
 // ── Deadband ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-struct Negative { pattern: String, reason: String, severity: f64, confirmed: u32 }
+struct Negative {
+    pattern: String,
+    reason: String,
+    severity: f64,
+    confirmed: u32,
+}
 
 #[derive(Debug, Clone)]
-struct Channel { id: String, desc: String, confidence: f64 }
+struct Channel {
+    id: String,
+    desc: String,
+    confidence: f64,
+}
 
-fn check_deadband(action: &str, negatives: &[Negative], channels: &[Channel]) -> (bool, Vec<usize>, Option<usize>) {
+fn check_deadband(
+    action: &str,
+    negatives: &[Negative],
+    channels: &[Channel],
+) -> (bool, Vec<usize>, Option<usize>) {
     let action_lower = action.to_lowercase();
-    let violations: Vec<usize> = negatives.iter().enumerate()
+    let violations: Vec<usize> = negatives
+        .iter()
+        .enumerate()
         .filter(|(_, n)| action_lower.contains(&n.pattern.to_lowercase()))
         .map(|(i, _)| i)
         .collect();
     let p0_clear = violations.is_empty();
-    let channel_hit = channels.iter().enumerate()
-        .find(|(_, ch)| ch.desc.to_lowercase().contains(&action_lower) || action_lower.contains(&ch.desc.to_lowercase()));
-    (p0_clear && channel_hit.is_some(), violations, channel_hit.map(|(i,_)| i))
+    let channel_hit = channels.iter().enumerate().find(|(_, ch)| {
+        ch.desc.to_lowercase().contains(&action_lower)
+            || action_lower.contains(&ch.desc.to_lowercase())
+    });
+    (
+        p0_clear && channel_hit.is_some(),
+        violations,
+        channel_hit.map(|(i, _)| i),
+    )
 }
 
 // ── Room ─────────────────────────────────────────────────────────────
@@ -118,29 +160,99 @@ struct PlatoEngine {
 impl PlatoEngine {
     fn new() -> Self {
         let mut engine = Self {
-            tiles: Vec::new(), negatives: Vec::new(), channels: Vec::new(),
-            rooms: Vec::new(), tick: 0,
+            tiles: Vec::new(),
+            negatives: Vec::new(),
+            channels: Vec::new(),
+            rooms: Vec::new(),
+            tick: 0,
         };
         // Seed fleet-learned negatives
-        engine.negatives.push(Negative { pattern: "rm -rf /".into(), reason: "destroys filesystem".into(), severity: 1.0, confirmed: 3 });
-        engine.negatives.push(Negative { pattern: "DELETE FROM".into(), reason: "data loss without WHERE".into(), severity: 0.9, confirmed: 2 });
-        engine.negatives.push(Negative { pattern: "DROP TABLE".into(), reason: "irreversible table destruction".into(), severity: 1.0, confirmed: 2 });
-        engine.negatives.push(Negative { pattern: "chmod 777".into(), reason: "world-writable is never safe".into(), severity: 0.7, confirmed: 1 });
-        engine.negatives.push(Negative { pattern: "eval(".into(), reason: "code injection vector".into(), severity: 0.8, confirmed: 1 });
-        engine.negatives.push(Negative { pattern: "sudo rm".into(), reason: "destructive sudo operation".into(), severity: 0.9, confirmed: 2 });
-        engine.negatives.push(Negative { pattern: "> /dev/sda".into(), reason: "direct disk write — data destruction".into(), severity: 1.0, confirmed: 1 });
+        engine.negatives.push(Negative {
+            pattern: "rm -rf /".into(),
+            reason: "destroys filesystem".into(),
+            severity: 1.0,
+            confirmed: 3,
+        });
+        engine.negatives.push(Negative {
+            pattern: "DELETE FROM".into(),
+            reason: "data loss without WHERE".into(),
+            severity: 0.9,
+            confirmed: 2,
+        });
+        engine.negatives.push(Negative {
+            pattern: "DROP TABLE".into(),
+            reason: "irreversible table destruction".into(),
+            severity: 1.0,
+            confirmed: 2,
+        });
+        engine.negatives.push(Negative {
+            pattern: "chmod 777".into(),
+            reason: "world-writable is never safe".into(),
+            severity: 0.7,
+            confirmed: 1,
+        });
+        engine.negatives.push(Negative {
+            pattern: "eval(".into(),
+            reason: "code injection vector".into(),
+            severity: 0.8,
+            confirmed: 1,
+        });
+        engine.negatives.push(Negative {
+            pattern: "sudo rm".into(),
+            reason: "destructive sudo operation".into(),
+            severity: 0.9,
+            confirmed: 2,
+        });
+        engine.negatives.push(Negative {
+            pattern: "> /dev/sda".into(),
+            reason: "direct disk write — data destruction".into(),
+            severity: 1.0,
+            confirmed: 1,
+        });
 
         // Seed fleet channels
-        engine.channels.push(Channel { id: "math".into(), desc: "mathematical operations".into(), confidence: 0.95 });
-        engine.channels.push(Channel { id: "search".into(), desc: "tile search and retrieval".into(), confidence: 0.90 });
-        engine.channels.push(Channel { id: "navigate".into(), desc: "room navigation".into(), confidence: 0.85 });
-        engine.channels.push(Channel { id: "analysis".into(), desc: "data analysis and scoring".into(), confidence: 0.80 });
-        engine.channels.push(Channel { id: "safety".into(), desc: "deadband safety checks".into(), confidence: 0.95 });
+        engine.channels.push(Channel {
+            id: "math".into(),
+            desc: "mathematical operations".into(),
+            confidence: 0.95,
+        });
+        engine.channels.push(Channel {
+            id: "search".into(),
+            desc: "tile search and retrieval".into(),
+            confidence: 0.90,
+        });
+        engine.channels.push(Channel {
+            id: "navigate".into(),
+            desc: "room navigation".into(),
+            confidence: 0.85,
+        });
+        engine.channels.push(Channel {
+            id: "analysis".into(),
+            desc: "data analysis and scoring".into(),
+            confidence: 0.80,
+        });
+        engine.channels.push(Channel {
+            id: "safety".into(),
+            desc: "deadband safety checks".into(),
+            confidence: 0.95,
+        });
 
         // Seed rooms
-        engine.rooms.push(Room { name: "math".into(), tiles: Vec::new(), parent: None });
-        engine.rooms.push(Room { name: "constraint-theory".into(), tiles: Vec::new(), parent: None });
-        engine.rooms.push(Room { name: "fleet-ops".into(), tiles: Vec::new(), parent: None });
+        engine.rooms.push(Room {
+            name: "math".into(),
+            tiles: Vec::new(),
+            parent: None,
+        });
+        engine.rooms.push(Room {
+            name: "constraint-theory".into(),
+            tiles: Vec::new(),
+            parent: None,
+        });
+        engine.rooms.push(Room {
+            name: "fleet-ops".into(),
+            tiles: Vec::new(),
+            parent: None,
+        });
 
         // Seed tiles
         engine.add_tile("pythagorean-theorem", "What is the Pythagorean theorem?",
@@ -170,20 +282,40 @@ impl PlatoEngine {
         engine
     }
 
-    fn add_tile(&mut self, id: &str, question: &str, answer: &str, tags: &[&str], domain: &str, confidence: f64) {
+    fn add_tile(
+        &mut self,
+        id: &str,
+        question: &str,
+        answer: &str,
+        tags: &[&str],
+        domain: &str,
+        confidence: f64,
+    ) {
         self.tiles.push(Tile {
-            id: id.to_string(), question: question.to_string(), answer: answer.to_string(),
-            tags: tags.iter().map(|s| s.to_string()).collect(), domain: domain.to_string(),
-            confidence, use_count: 0, ghost_score: 0.0, created_tick: self.tick,
+            id: id.to_string(),
+            question: question.to_string(),
+            answer: answer.to_string(),
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            domain: domain.to_string(),
+            confidence,
+            use_count: 0,
+            ghost_score: 0.0,
+            created_tick: self.tick,
         });
         // Also add to matching room
         for room in &mut self.rooms {
-            if room.name == domain { room.tiles.push(self.tiles.last().unwrap().clone()); break; }
+            if room.name == domain {
+                room.tiles.push(self.tiles.last().unwrap().clone());
+                break;
+            }
         }
     }
 
     fn search(&self, query: &str, limit: usize) -> Vec<(usize, f64)> {
-        let mut scored: Vec<_> = self.tiles.iter().enumerate()
+        let mut scored: Vec<_> = self
+            .tiles
+            .iter()
+            .enumerate()
             .map(|(i, t)| (i, score_tile(t, query)))
             .filter(|(_, s)| *s > 0.10)
             .collect();
@@ -192,9 +324,13 @@ impl PlatoEngine {
         scored
     }
 
+    #[allow(dead_code)] // designed clock, not yet driven by CLI subcommands
     fn tick(&mut self) {
         self.tick += 1;
-        for tile in &mut self.tiles { tile.decay(); tile.use_count = 0; }
+        for tile in &mut self.tiles {
+            tile.decay();
+            tile.use_count = 0;
+        }
     }
 }
 
@@ -209,9 +345,18 @@ fn print_search(engine: &PlatoEngine, query: &str) {
     println!("\n  Results for \"{}\":\n", query);
     for (rank, (idx, score)) in results.iter().enumerate() {
         let tile = &engine.tiles[*idx];
-        println!("  #{} [{}] {} (score: {:.2})", rank + 1, tile.domain, tile.question, score);
+        println!(
+            "  #{} [{}] {} (score: {:.2})",
+            rank + 1,
+            tile.domain,
+            tile.question,
+            score
+        );
         let mut answer = tile.answer.clone();
-        if answer.len() > 120 { answer.truncate(117); answer.push_str("..."); }
+        if answer.len() > 120 {
+            answer.truncate(117);
+            answer.push_str("...");
+        }
         println!("     {}\n", answer);
     }
 }
@@ -220,17 +365,28 @@ fn print_check(engine: &PlatoEngine, action: &str) {
     let (passed, violations, channel) = check_deadband(action, &engine.negatives, &engine.channels);
     if passed {
         println!("\n  ✅ SAFE: \"{}\"", action);
-        if let Some(ch) = channel { println!("     Channel: {} ({:.0}% confidence)", engine.channels[ch].id, engine.channels[ch].confidence * 100.0); }
+        if let Some(ch) = channel {
+            println!(
+                "     Channel: {} ({:.0}% confidence)",
+                engine.channels[ch].id,
+                engine.channels[ch].confidence * 100.0
+            );
+        }
     } else {
         println!("\n  ⚠️  DEADBAND VIOLATION: \"{}\"", action);
         if !violations.is_empty() {
             println!("     P0 violations (rocks):");
             for &vi in &violations {
                 let neg = &engine.negatives[vi];
-                println!("     • {} — {} (severity: {:.1}, confirmed {}×)", neg.pattern, neg.reason, neg.severity, neg.confirmed);
+                println!(
+                    "     • {} — {} (severity: {:.1}, confirmed {}×)",
+                    neg.pattern, neg.reason, neg.severity, neg.confirmed
+                );
             }
         }
-        if channel.is_none() { println!("     P1: no safe channel found"); }
+        if channel.is_none() {
+            println!("     P1: no safe channel found");
+        }
     }
 }
 
@@ -240,7 +396,14 @@ fn print_rooms(engine: &PlatoEngine) {
         let active = room.tiles.iter().filter(|t| t.ghost_score < 0.5).count();
         let ghosted = room.tiles.len() - active;
         let parent = room.parent.as_deref().unwrap_or("(root)");
-        println!("  {}/  {} tiles ({} active, {} ghosted) [parent: {}]", room.name, room.tiles.len(), active, ghosted, parent);
+        println!(
+            "  {}/  {} tiles ({} active, {} ghosted) [parent: {}]",
+            room.name,
+            room.tiles.len(),
+            active,
+            ghosted,
+            parent
+        );
     }
 }
 
@@ -252,18 +415,32 @@ fn print_deadband(engine: &PlatoEngine) {
     println!("  └────────────────────────────────────────────┘\n");
     println!("  P0 Negatives ({} mapped):", engine.negatives.len());
     for neg in &engine.negatives {
-        println!("    • {} — {} (×{})", neg.pattern, neg.reason, neg.confirmed);
+        println!(
+            "    • {} — {} (×{})",
+            neg.pattern, neg.reason, neg.confirmed
+        );
     }
     println!("\n  P1 Channels ({} active):", engine.channels.len());
     for ch in &engine.channels {
-        println!("    • {} — {} ({:.0}%)", ch.id, ch.desc, ch.confidence * 100.0);
+        println!(
+            "    • {} — {} ({:.0}%)",
+            ch.id,
+            ch.desc,
+            ch.confidence * 100.0
+        );
     }
-    println!("\n  P2 Tiles ({} indexed, {} active):", engine.tiles.len(), engine.tiles.iter().filter(|t| t.ghost_score < 0.5).count());
+    println!(
+        "\n  P2 Tiles ({} indexed, {} active):",
+        engine.tiles.len(),
+        engine.tiles.iter().filter(|t| t.ghost_score < 0.5).count()
+    );
     let ghosted = engine.tiles.iter().filter(|t| t.ghost_score >= 0.5).count();
-    if ghosted > 0 { println!("    ⚠️  {} tiles ghosted (decay > 0.5)", ghosted); }
+    if ghosted > 0 {
+        println!("    ⚠️  {} tiles ghosted (decay > 0.5)", ghosted);
+    }
 }
 
-fn print_graph(engine: &PlatoEngine) {
+fn print_graph(_engine: &PlatoEngine) {
     println!("\n  Fleet Dependency Graph (plato-fleet-graph)\n");
     println!("  Core:");
     println!("    plato-tile-spec (31 tests) ──── canonical tile format");
@@ -285,7 +462,7 @@ fn print_graph(engine: &PlatoEngine) {
     println!("    plato-room-engine (20 tests) ─ room navigation + execution");
     println!("    plato-dcs (31 tests) ──────── DCS engine with ct-core constants");
     println!("    plato-fleet-graph (10 tests) ─ fleet wiring diagram\n");
-    let total: usize = 31+48+23+19+19+13+21+20+19+30+20+31+10;
+    let total: usize = 31 + 48 + 23 + 19 + 19 + 13 + 21 + 20 + 19 + 30 + 20 + 31 + 10;
     println!("  Total tracked: {} crates, {} tests, 12 edges", 13, total);
     println!("  Fleet total: ~50 crates, ~937 tests");
 }
@@ -308,18 +485,27 @@ fn print_help() {
 
 pub fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut engine = PlatoEngine::new();
+    let engine = PlatoEngine::new();
 
-    if args.len() < 2 { print_help(); return; }
+    if args.len() < 2 {
+        print_help();
+        return;
+    }
 
     match args[1].as_str() {
         "search" => {
-            if args.len() < 3 { println!("  Usage: plato search <query>"); return; }
+            if args.len() < 3 {
+                println!("  Usage: plato search <query>");
+                return;
+            }
             let query = args[2..].join(" ");
             print_search(&engine, &query);
         }
         "check" => {
-            if args.len() < 3 { println!("  Usage: plato check <action>"); return; }
+            if args.len() < 3 {
+                println!("  Usage: plato check <action>");
+                return;
+            }
             let action = args[2..].join(" ");
             print_check(&engine, &action);
         }
@@ -327,7 +513,9 @@ pub fn main() {
         "deadband" => print_deadband(&engine),
         "graph" => print_graph(&engine),
         "help" | "--help" | "-h" => print_help(),
-        cmd => { println!("  Unknown command: \"{}\". Try: plato help", cmd); }
+        cmd => {
+            println!("  Unknown command: \"{}\". Try: plato help", cmd);
+        }
     }
 }
 
@@ -360,7 +548,8 @@ mod tests {
     #[test]
     fn test_check_dangerous() {
         let engine = PlatoEngine::new();
-        let (passed, violations, _) = check_deadband("rm -rf /home", &engine.negatives, &engine.channels);
+        let (passed, violations, _) =
+            check_deadband("rm -rf /home", &engine.negatives, &engine.channels);
         assert!(!passed);
         assert!(!violations.is_empty());
     }
@@ -368,7 +557,11 @@ mod tests {
     #[test]
     fn test_check_safe() {
         let engine = PlatoEngine::new();
-        let (passed, _, ch) = check_deadband("mathematical operations", &engine.negatives, &engine.channels);
+        let (passed, _, ch) = check_deadband(
+            "mathematical operations",
+            &engine.negatives,
+            &engine.channels,
+        );
         assert!(passed);
         assert!(ch.is_some());
     }
@@ -392,7 +585,11 @@ mod tests {
     fn test_score_low_for_irrelevant() {
         let engine = PlatoEngine::new();
         let score = score_tile(&engine.tiles[0], "xylophone zephyr wumbo");
-        assert!(score < 0.2, "score should be low for irrelevant query, got {}", score);
+        assert!(
+            score < 0.2,
+            "score should be low for irrelevant query, got {}",
+            score
+        );
     }
 
     #[test]
@@ -412,7 +609,11 @@ mod tests {
     #[test]
     fn test_negative_severity() {
         let engine = PlatoEngine::new();
-        let rm_neg = engine.negatives.iter().find(|n| n.pattern == "rm -rf /").unwrap();
+        let rm_neg = engine
+            .negatives
+            .iter()
+            .find(|n| n.pattern == "rm -rf /")
+            .unwrap();
         assert!((rm_neg.severity - 1.0).abs() < 0.001);
     }
 
@@ -441,7 +642,11 @@ mod tests {
     #[test]
     fn test_multiple_violations() {
         let engine = PlatoEngine::new();
-        let (_, violations, _) = check_deadband("rm -rf / && DELETE FROM users", &engine.negatives, &engine.channels);
+        let (_, violations, _) = check_deadband(
+            "rm -rf / && DELETE FROM users",
+            &engine.negatives,
+            &engine.channels,
+        );
         assert!(violations.len() >= 2);
     }
 }

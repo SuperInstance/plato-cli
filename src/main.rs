@@ -1,1 +1,3 @@
-fn main() { plato_cli::main() }
+fn main() {
+    plato_cli::main()
+}
